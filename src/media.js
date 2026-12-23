@@ -21,6 +21,10 @@ const SUPPORTED_IMAGE_MIMES = new Set([
   'image/gif',
 ]);
 
+function matchesBytes(buf, offset, b0, b1, b2, b3) {
+  return buf[offset] === b0 && buf[offset + 1] === b1 && buf[offset + 2] === b2 && buf[offset + 3] === b3;
+}
+
 /**
  * Normalizes audio MIME types returned by Meta Messenger CDN (which frequently
  * labels voice notes as `video/mp4`, `audio/mp4`, or `audio/x-m4a`) into MIME
@@ -31,32 +35,30 @@ export function detectAudioMimeType(contentType = '', url = '', buffer = null) {
 
   if (buffer && buffer.length >= 12) {
     // RIFF....WAVE
-    if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WAVE') {
+    if (matchesBytes(buffer, 0, 0x52, 0x49, 0x46, 0x46) && matchesBytes(buffer, 8, 0x57, 0x41, 0x56, 0x45)) {
       return 'audio/wav';
     }
     // OggS
-    if (buffer.subarray(0, 4).toString('ascii') === 'OggS') {
+    if (matchesBytes(buffer, 0, 0x4f, 0x67, 0x67, 0x53)) {
       return 'audio/ogg';
     }
     // fLaC
-    if (buffer.subarray(0, 4).toString('ascii') === 'fLaC') {
+    if (matchesBytes(buffer, 0, 0x66, 0x4c, 0x61, 0x43)) {
       return 'audio/flac';
     }
     // MP4 / M4A container ("ftyp" at offset 4)
-    if (buffer.subarray(4, 8).toString('ascii') === 'ftyp') {
+    if (matchesBytes(buffer, 4, 0x66, 0x74, 0x79, 0x70)) {
       return 'audio/m4a';
     }
     // WebM / Matroska EBML header
-    if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) {
+    if (matchesBytes(buffer, 0, 0x1a, 0x45, 0xdf, 0xa3)) {
       return 'audio/webm';
     }
     // MP3 ID3 tag or frame sync
-    if (
-      buffer.subarray(0, 3).toString('ascii') === 'ID3' ||
-      (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0 && (buffer[1] & 0x16) !== 0x10)
-    ) {
+    const isId3 = buffer[0] === 0x49 && buffer[1] === 0x44 && buffer[2] === 0x33;
+    if (isId3 || (buffer[0] === 0xff && (buffer[1] & 0xe0) === 0xe0 && (buffer[1] & 0x16) !== 0x10)) {
       // Distinguish ADTS AAC (layer bits == 00) from MP3
-      if (buffer[0] === 0xff && (buffer[1] & 0x06) === 0x00 && buffer.subarray(0, 3).toString('ascii') !== 'ID3') {
+      if (!isId3 && buffer[0] === 0xff && (buffer[1] & 0x06) === 0x00) {
         return 'audio/aac';
       }
       return 'audio/mp3';
@@ -102,11 +104,11 @@ export function detectImageMimeType(contentType = '', url = '', buffer = null) {
 
   if (buffer && buffer.length >= 12) {
     if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
-    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return 'image/png';
-    if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') {
+    if (matchesBytes(buffer, 0, 0x89, 0x50, 0x4e, 0x47)) return 'image/png';
+    if (matchesBytes(buffer, 0, 0x52, 0x49, 0x46, 0x46) && matchesBytes(buffer, 8, 0x57, 0x45, 0x42, 0x50)) {
       return 'image/webp';
     }
-    if (buffer.subarray(0, 3).toString('ascii') === 'GIF') return 'image/gif';
+    if (buffer[0] === 0x47 && buffer[1] === 0x49 && buffer[2] === 0x46) return 'image/gif';
   }
 
   if (SUPPORTED_IMAGE_MIMES.has(cleanHeader)) return cleanHeader;
@@ -148,15 +150,31 @@ function validateMediaUrl(url, { allowHttp = false, allowedHosts = DEFAULT_ALLOW
   return parsedUrl;
 }
 
+function toBuffer(chunks, total) {
+  if (chunks.length === 0) return Buffer.alloc(0);
+  if (chunks.length === 1) {
+    const only = chunks[0];
+    if (Buffer.isBuffer(only)) return only;
+    // Avoid pinning a large shared backing ArrayBuffer for a tiny slice.
+    if (only.buffer.byteLength <= only.byteLength * 2) {
+      return Buffer.from(only.buffer, only.byteOffset, only.byteLength);
+    }
+  }
+  return Buffer.concat(chunks, total);
+}
+
 /**
  * Downloads a remote media attachment from trusted Meta CDN hosts into memory,
- * enforcing HTTPS, redirect host validation, a max byte size, and a timeout.
+ * enforcing HTTPS, redirect host validation, per-item & aggregate byte limits,
+ * connection reuse (body cancellation on error/redirect), and timeouts.
  */
 export async function downloadMedia(
   url,
   {
     kind = 'audio',
     maxBytes = 12 * 1024 * 1024,
+    byteBudget = null,
+    signal = null,
     timeoutMs = 20000,
     maxRedirects = 3,
     allowHttp = false,
@@ -168,13 +186,17 @@ export async function downloadMedia(
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const requestSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal;
+  let addedDeclared = 0;
+  let addedUsed = 0;
 
   try {
     let response;
     for (let redirects = 0; redirects <= maxRedirects; redirects++) {
-      response = await fetchImpl(currentUrl, { signal: controller.signal, redirect: 'manual' });
+      response = await fetchImpl(currentUrl, { signal: requestSignal, redirect: 'manual' });
       if (response.status >= 300 && response.status < 400) {
         const location = response.headers.get('location');
+        await response.body?.cancel?.().catch(() => {});
         if (!location) {
           throw new Error(`Redirect missing location header for ${kind}`);
         }
@@ -189,12 +211,22 @@ export async function downloadMedia(
     }
 
     if (!response || !response.ok) {
+      await response?.body?.cancel?.().catch(() => {});
       throw new Error(`Failed to download ${kind}: HTTP ${response?.status ?? 'unknown'}`);
     }
 
     const declaredLen = Number.parseInt(response.headers.get('content-length') || '0', 10);
     if (declaredLen > maxBytes) {
+      await response.body?.cancel?.().catch(() => {});
       throw new Error(`${kind} attachment exceeds size limit (${declaredLen} > ${maxBytes} bytes)`);
+    }
+    if (byteBudget && declaredLen > 0) {
+      byteBudget.declared = (byteBudget.declared || 0) + declaredLen;
+      addedDeclared = declaredLen;
+      if (byteBudget.declared > byteBudget.limit) {
+        await response.body?.cancel?.().catch(() => {});
+        throw new Error(`${kind} attachment exceeds size limit (${byteBudget.declared} > ${byteBudget.limit} bytes)`);
+      }
     }
 
     const chunks = [];
@@ -202,25 +234,47 @@ export async function downloadMedia(
 
     if (response.body) {
       const reader = response.body.getReader();
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel();
-          throw new Error(`${kind} attachment exceeds size limit (>${maxBytes} bytes)`);
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          const chunkLen = value.byteLength;
+          total += chunkLen;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`${kind} attachment exceeds size limit (>${maxBytes} bytes)`);
+          }
+          if (byteBudget) {
+            byteBudget.used += chunkLen;
+            addedUsed += chunkLen;
+            if (byteBudget.used > byteBudget.limit) {
+              await reader.cancel().catch(() => {});
+              throw new Error(`${kind} attachment exceeds size limit (>${byteBudget.limit} bytes)`);
+            }
+          }
+          chunks.push(value);
         }
-        chunks.push(Buffer.from(value));
+      } finally {
+        reader.releaseLock?.();
       }
     } else {
       const arr = await response.arrayBuffer();
-      if (arr.byteLength > maxBytes) {
-        throw new Error(`${kind} attachment exceeds size limit (${arr.byteLength} > ${maxBytes} bytes)`);
+      total = arr.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`${kind} attachment exceeds size limit (${total} > ${maxBytes} bytes)`);
+      }
+      if (byteBudget) {
+        byteBudget.used += total;
+        addedUsed += total;
+        if (byteBudget.used > byteBudget.limit) {
+          throw new Error(`${kind} attachment exceeds size limit (${byteBudget.used} > ${byteBudget.limit} bytes)`);
+        }
       }
       chunks.push(Buffer.from(arr));
     }
 
-    const buffer = Buffer.concat(chunks);
+    const buffer = toBuffer(chunks, total);
     const contentType = response.headers.get('content-type') || '';
     const mimeType =
       kind === 'image'
@@ -228,6 +282,12 @@ export async function downloadMedia(
         : detectAudioMimeType(contentType, url, buffer);
 
     return { buffer, mimeType, bytes: buffer.length };
+  } catch (err) {
+    if (byteBudget) {
+      byteBudget.declared = Math.max(0, (byteBudget.declared || 0) - addedDeclared);
+      byteBudget.used = Math.max(0, byteBudget.used - addedUsed);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }

@@ -1,14 +1,43 @@
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+const DEFAULT_MODEL_404_TTL_MS = 5 * 60 * 1000;
+const defaultUnavailableModels = new Map();
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function buildModelsList(primary, fallback) {
-  const models = [];
-  if (primary) models.push(primary);
-  if (fallback && fallback !== primary) models.push(fallback);
-  return models;
+export function clearModelAvailabilityCache() {
+  defaultUnavailableModels.clear();
+}
+
+function buildModelsList(primary, fallback, unavailableModels, now) {
+  const all = [];
+  if (primary) all.push(primary);
+  if (fallback && fallback !== primary) all.push(fallback);
+  if (!unavailableModels || all.length <= 1) return all;
+
+  const available = [];
+  for (const name of all) {
+    const expiresAt = unavailableModels.get(name);
+    if (expiresAt !== undefined) {
+      if (expiresAt > now) continue;
+      unavailableModels.delete(name);
+    }
+    available.push(name);
+  }
+  return available.length > 0 ? available : all;
+}
+
+function computeRetryDelayMs(res, attempt, baseDelayMs) {
+  const retryAfter = res?.headers?.get?.('retry-after');
+  if (retryAfter) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && seconds > 0) {
+      return Math.min(3000, Math.round(seconds * 1000));
+    }
+  }
+  const jitter = Math.floor(Math.random() * 150);
+  return Math.min(3000, baseDelayMs * attempt + jitter);
 }
 
 /**
@@ -20,11 +49,13 @@ export function extractGeminiText(data) {
   const parts = candidates[0]?.content?.parts;
   if (!Array.isArray(parts)) return '';
 
-  return parts
-    .filter((p) => typeof p?.text === 'string' && !p.thought)
-    .map((p) => p.text)
-    .join('')
-    .trim();
+  let result = '';
+  for (const p of parts) {
+    if (typeof p?.text === 'string' && !p.thought) {
+      result += p.text;
+    }
+  }
+  return result.trim();
 }
 
 /**
@@ -42,6 +73,9 @@ export async function generateKhmerReply({
   maxOutputTokens = 1024,
   fetchImpl = fetch,
   timeoutMs = 30000,
+  retryBaseDelayMs = 600,
+  model404TtlMs = DEFAULT_MODEL_404_TTL_MS,
+  unavailableModels = fetchImpl === fetch ? defaultUnavailableModels : null,
 }) {
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured');
@@ -77,7 +111,8 @@ export async function generateKhmerReply({
     },
   ];
 
-  const payload = {
+  // Serialize the potentially multi-MB multimodal payload once across retries/fallbacks.
+  const serializedPayload = JSON.stringify({
     system_instruction: {
       parts: [{ text: systemPrompt }],
     },
@@ -86,9 +121,10 @@ export async function generateKhmerReply({
       temperature,
       maxOutputTokens,
     },
-  };
+  });
 
-  const models = buildModelsList(model, fallbackModel);
+  const now = Date.now();
+  const models = buildModelsList(model, fallbackModel, unavailableModels, now);
   let lastError = null;
 
   for (const candidateModel of models) {
@@ -108,7 +144,7 @@ export async function generateKhmerReply({
             'Content-Type': 'application/json',
             'x-goog-api-key': apiKey,
           },
-          body: JSON.stringify(payload),
+          body: serializedPayload,
           signal: controller.signal,
         });
 
@@ -127,20 +163,23 @@ export async function generateKhmerReply({
         err.status = res.status;
         lastError = err;
 
-        // If model not found (404), immediately try fallback model.
+        // If model not found (404), cache unavailability and immediately try fallback model.
         if (res.status === 404) {
+          if (unavailableModels && model404TtlMs > 0) {
+            unavailableModels.set(candidateModel, Date.now() + model404TtlMs);
+          }
           break;
         }
         // Retry once on transient 429 / 5xx before moving to fallback model.
         if (RETRYABLE_STATUSES.has(res.status) && attempt < maxAttempts) {
-          await sleep(1200 * attempt);
+          await sleep(computeRetryDelayMs(res, attempt, retryBaseDelayMs));
           continue;
         }
         break;
       } catch (err) {
         lastError = err;
         if (err.name === 'AbortError' && attempt < maxAttempts) {
-          await sleep(800);
+          await sleep(Math.min(1000, retryBaseDelayMs));
           continue;
         }
         break;
@@ -158,11 +197,16 @@ export async function generateKhmerReply({
  */
 export function buildUserParts({ text = '', mediaItems = [] }) {
   const parts = [];
-  const hasAudio = mediaItems.some((m) => m.kind === 'audio');
-  const hasImage = mediaItems.some((m) => m.kind === 'image');
+  let hasAudio = false;
+  let hasImage = false;
+  for (const m of mediaItems) {
+    if (m.kind === 'audio') hasAudio = true;
+    else if (m.kind === 'image') hasImage = true;
+  }
 
-  if (text && text.trim()) {
-    parts.push({ text: text.trim() });
+  const trimmed = text ? text.trim() : '';
+  if (trimmed) {
+    parts.push({ text: trimmed });
   } else if (hasAudio && hasImage) {
     parts.push({
       text: 'អតិថិជនបានផ្ញើសារជាសំឡេង និងរូបភាព។ សូមស្តាប់សំឡេង និងពិនិត្យរូបភាព រួចឆ្លើយតបជាភាសាខ្មែរគួរសម និងច្បាស់លាស់។',

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 
 const MESSENGER_TEXT_LIMIT = 1900; // Meta limit is 2000 UTF-16 code units; keep safe margin.
 const graphemeSegmenter = new Intl.Segmenter('km', { granularity: 'grapheme' });
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
 
 /**
  * Verifies Meta's X-Hub-Signature-256 header against the raw request body Buffer.
@@ -10,20 +11,17 @@ const graphemeSegmenter = new Intl.Segmenter('km', { granularity: 'grapheme' });
 export function verifyMetaSignature(rawBody, signatureHeader, appSecret) {
   if (!appSecret || !signatureHeader || !signatureHeader.startsWith('sha256=')) return false;
 
-  const expectedHex = crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
   const providedHex = signatureHeader.slice('sha256='.length).trim();
+  if (!HEX_64_RE.test(providedHex)) return false;
 
-  if (expectedHex.length !== providedHex.length) return false;
-  try {
-    return crypto.timingSafeEqual(Buffer.from(expectedHex, 'hex'), Buffer.from(providedHex, 'hex'));
-  } catch {
-    return false;
-  }
+  const expectedBuf = crypto.createHmac('sha256', appSecret).update(rawBody).digest();
+  const providedBuf = Buffer.from(providedHex, 'hex');
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
 /**
  * Splits long text into chunks safe for Facebook Messenger Send API without
- * breaking lines or UTF-16 surrogate pairs.
+ * breaking lines, Khmer grapheme clusters, or UTF-16 surrogate pairs.
  */
 export function splitMessageForMessenger(text, maxLen = MESSENGER_TEXT_LIMIT) {
   const cleaned = (text || '').trim();
@@ -66,27 +64,41 @@ export function splitMessageForMessenger(text, maxLen = MESSENGER_TEXT_LIMIT) {
   return chunks;
 }
 
-async function callSendApi({ pageAccessToken, graphVersion = 'v22.0', body, fetchImpl = fetch }) {
+async function callSendApi({
+  pageAccessToken,
+  graphVersion = 'v22.0',
+  body,
+  fetchImpl = fetch,
+  timeoutMs = 15000,
+}) {
   if (!pageAccessToken) {
     throw new Error('META_PAGE_ACCESS_TOKEN is not configured');
   }
 
   const url = `https://graph.facebook.com/${encodeURIComponent(graphVersion)}/me/messages`;
-  const res = await fetchImpl(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${pageAccessToken}`,
-    },
-    body: JSON.stringify(body),
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(`Meta Send API HTTP ${res.status}: ${errText.slice(0, 300)}`);
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${pageAccessToken}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(`Meta Send API HTTP ${res.status}: ${errText.slice(0, 300)}`);
+    }
+
+    return res.json().catch(() => ({}));
+  } finally {
+    clearTimeout(timer);
   }
-
-  return res.json().catch(() => ({}));
 }
 
 export async function sendSenderAction({
@@ -95,11 +107,13 @@ export async function sendSenderAction({
   pageAccessToken,
   graphVersion = 'v22.0',
   fetchImpl = fetch,
+  timeoutMs = 5000,
 }) {
   return callSendApi({
     pageAccessToken,
     graphVersion,
     fetchImpl,
+    timeoutMs,
     body: {
       recipient: { id: recipientId },
       sender_action: action,
@@ -113,6 +127,7 @@ export async function sendTextMessage({
   pageAccessToken,
   graphVersion = 'v22.0',
   fetchImpl = fetch,
+  timeoutMs = 15000,
 }) {
   const chunks = splitMessageForMessenger(text);
   const results = [];
@@ -121,6 +136,7 @@ export async function sendTextMessage({
       pageAccessToken,
       graphVersion,
       fetchImpl,
+      timeoutMs,
       body: {
         recipient: { id: recipientId },
         messaging_type: 'RESPONSE',

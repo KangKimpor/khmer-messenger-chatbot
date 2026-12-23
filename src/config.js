@@ -35,6 +35,10 @@ export function loadConfig(env = process.env) {
   const port = Number.parseInt(env.PORT || '3000', 10);
   const maxHistoryTurns = Number.parseInt(env.MAX_HISTORY_TURNS || '10', 10);
   const maxMediaBytes = Number.parseInt(env.MAX_MEDIA_BYTES || String(12 * 1024 * 1024), 10);
+  const maxUsers = Number.parseInt(env.MAX_USERS || '1000', 10);
+  const maxConcurrentEvents = Number.parseInt(env.MAX_CONCURRENT_EVENTS || '16', 10);
+  const maxPendingEvents = Number.parseInt(env.MAX_PENDING_EVENTS || '500', 10);
+  const maxQueuePerSender = Number.parseInt(env.MAX_QUEUE_PER_SENDER || '20', 10);
   const metaAppSecret = (env.META_APP_SECRET || '').trim();
   const isProduction = env.NODE_ENV === 'production';
   const strictSignature =
@@ -55,6 +59,13 @@ export function loadConfig(env = process.env) {
     metaGraphVersion: (env.META_GRAPH_VERSION || 'v22.0').trim(),
     maxHistoryTurns: Number.isFinite(maxHistoryTurns) && maxHistoryTurns >= 0 ? maxHistoryTurns : 10,
     maxMediaBytes: Number.isFinite(maxMediaBytes) && maxMediaBytes > 0 ? maxMediaBytes : 12 * 1024 * 1024,
+    maxUsers: Number.isFinite(maxUsers) && maxUsers > 0 ? maxUsers : 1000,
+    maxConcurrentEvents:
+      Number.isFinite(maxConcurrentEvents) && maxConcurrentEvents > 0 ? maxConcurrentEvents : 16,
+    maxPendingEvents:
+      Number.isFinite(maxPendingEvents) && maxPendingEvents > 0 ? maxPendingEvents : 500,
+    maxQueuePerSender:
+      Number.isFinite(maxQueuePerSender) && maxQueuePerSender > 0 ? maxQueuePerSender : 20,
     dataFile: path.resolve(process.cwd(), env.DATA_FILE || 'data/conversations.json'),
     systemPromptFile: path.resolve(process.cwd(), env.SYSTEM_PROMPT_FILE || 'config/system-prompt.txt'),
     enablePlayground: env.ENABLE_PLAYGROUND === 'true',
@@ -71,4 +82,47 @@ export function loadSystemPrompt(filePath) {
   } catch {
     return DEFAULT_SYSTEM_PROMPT;
   }
+}
+
+/**
+ * Returns an async cached system-prompt loader that serves hot hits from memory
+ * with zero filesystem syscalls inside `ttlMs`, and refreshes asynchronously via
+ * `stat` + conditional `readFile` only when the file's mtime or size changes.
+ */
+export function createSystemPromptLoader(filePath, { ttlMs = 5000 } = {}) {
+  let cachedValue = null;
+  let cachedMtimeMs = -1;
+  let cachedSize = -1;
+  let lastCheckedAt = 0;
+  let inflight = null;
+
+  return function getSystemPrompt() {
+    const now = Date.now();
+    if (cachedValue !== null && now - lastCheckedAt < ttlMs) {
+      return cachedValue;
+    }
+    if (inflight) return inflight;
+
+    inflight = (async () => {
+      try {
+        const stat = await fs.promises.stat(filePath);
+        if (cachedValue === null || stat.mtimeMs !== cachedMtimeMs || stat.size !== cachedSize) {
+          const text = (await fs.promises.readFile(filePath, 'utf8')).trim();
+          cachedValue = text || DEFAULT_SYSTEM_PROMPT;
+          cachedMtimeMs = stat.mtimeMs;
+          cachedSize = stat.size;
+        }
+      } catch {
+        cachedValue = DEFAULT_SYSTEM_PROMPT;
+        cachedMtimeMs = -1;
+        cachedSize = -1;
+      } finally {
+        lastCheckedAt = Date.now();
+        inflight = null;
+      }
+      return cachedValue;
+    })();
+
+    return inflight;
+  };
 }

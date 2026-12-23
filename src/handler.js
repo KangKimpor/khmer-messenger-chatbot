@@ -3,6 +3,7 @@ import { downloadMedia } from './media.js';
 import { sendSenderAction, sendTextMessage } from './messenger.js';
 
 const RESET_COMMANDS = new Set(['/reset', 'reset', 'ចាប់ផ្តើមថ្មី', 'សម្អាត']);
+const MAX_CONCURRENT_DOWNLOADS = 4;
 
 const KHMER_MESSAGES = {
   resetDone: 'បាទ! បានសម្អាតប្រវត្តិសន្ទនារួចរាល់ហើយ។ តើខ្ញុំអាចជួយអ្វីបានខ្លះ? 😊',
@@ -23,6 +24,74 @@ function summarizeUserInput(text, mediaItems) {
   if (tags.length && cleanText) return `${tags.join(' ')} ${cleanText}`;
   if (tags.length) return tags.join(' ');
   return cleanText;
+}
+
+/**
+ * Downloads media attachments concurrently (up to `MAX_CONCURRENT_DOWNLOADS`),
+ * enforcing an aggregate `maxMediaBytes` cap across all attachments in real time
+ * and preserving original attachment order.
+ */
+async function downloadAttachmentsParallel(downloadTasks, { maxMediaBytes, downloadFn }) {
+  const byteBudget = { used: 0, declared: 0, limit: maxMediaBytes };
+  const batchAbort = new AbortController();
+  const results = new Array(downloadTasks.length).fill(null);
+
+  let nextIdx = 0;
+  let totalBytes = 0;
+  let sizeExceeded = false;
+  let sawDownloadError = false;
+
+  const workerCount = Math.min(MAX_CONCURRENT_DOWNLOADS, downloadTasks.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (true) {
+      if (sizeExceeded || batchAbort.signal.aborted) return;
+      const idx = nextIdx++;
+      if (idx >= downloadTasks.length) return;
+
+      const task = downloadTasks[idx];
+      const remainingAtStart = Math.max(0, maxMediaBytes - totalBytes);
+      if (remainingAtStart <= 0) {
+        sizeExceeded = true;
+        batchAbort.abort();
+        return;
+      }
+
+      try {
+        const downloaded = await downloadFn(task.url, {
+          kind: task.type,
+          maxBytes: remainingAtStart,
+          byteBudget,
+          signal: batchAbort.signal,
+        });
+
+        const itemBytes = downloaded.bytes ?? downloaded.buffer?.length ?? 0;
+        totalBytes += itemBytes;
+        if (totalBytes > maxMediaBytes) {
+          sizeExceeded = true;
+          batchAbort.abort();
+          return;
+        }
+        results[idx] = { kind: task.type, ...downloaded };
+      } catch (err) {
+        if (sizeExceeded) return;
+        console.error(`[media] Failed to download ${task.type}:`, err.message);
+        if (err.message?.includes('size limit')) {
+          sizeExceeded = true;
+          batchAbort.abort();
+          return;
+        }
+        sawDownloadError = true;
+      }
+    }
+  });
+
+  await Promise.all(workers);
+
+  return {
+    mediaItems: results.filter(Boolean),
+    sizeExceeded,
+    sawDownloadError,
+  };
 }
 
 /**
@@ -83,7 +152,14 @@ export async function handleMessagingEvent({
     }
   };
 
+  let indicatorPromise = null;
+
   const reply = async (text) => {
+    // Ensure mark_seen/typing_on complete before sending the final reply so
+    // typing_on can never arrive after the message and leave a stuck indicator.
+    if (indicatorPromise) {
+      await indicatorPromise;
+    }
     await safeSendText({
       recipientId: senderId,
       text,
@@ -99,44 +175,16 @@ export async function handleMessagingEvent({
     return { handled: true, reply: KHMER_MESSAGES.resetDone, reset: true };
   }
 
-  await notifyAction('mark_seen');
-  await notifyAction('typing_on');
-
-  const mediaItems = [];
-  let totalMediaBytes = 0;
+  // Classify attachments synchronously before touching the network.
+  const downloadTasks = [];
   let sawUnsupported = false;
-  let sawMediaDownloadError = false;
 
   for (const att of attachments) {
     const type = att?.type;
     const url = att?.payload?.url;
 
     if ((type === 'audio' || type === 'image') && url) {
-      const remainingBytes = config.maxMediaBytes - totalMediaBytes;
-      if (remainingBytes <= 0) {
-        await reply(KHMER_MESSAGES.mediaTooLarge);
-        return { handled: true, reply: KHMER_MESSAGES.mediaTooLarge, error: 'media_too_large' };
-      }
-      try {
-        const downloaded = await safeDownloadMedia(url, {
-          kind: type,
-          maxBytes: remainingBytes,
-        });
-        const itemBytes = downloaded.bytes ?? downloaded.buffer?.length ?? 0;
-        totalMediaBytes += itemBytes;
-        if (totalMediaBytes > config.maxMediaBytes) {
-          await reply(KHMER_MESSAGES.mediaTooLarge);
-          return { handled: true, reply: KHMER_MESSAGES.mediaTooLarge, error: 'media_too_large' };
-        }
-        mediaItems.push({ kind: type, ...downloaded });
-      } catch (err) {
-        console.error(`[media] Failed to download ${type}:`, err.message);
-        if (err.message.includes('size limit')) {
-          await reply(KHMER_MESSAGES.mediaTooLarge);
-          return { handled: true, reply: KHMER_MESSAGES.mediaTooLarge, error: 'media_too_large' };
-        }
-        sawMediaDownloadError = true;
-      }
+      downloadTasks.push({ type, url });
     } else if (type === 'fallback' || type === 'location') {
       if (att.title && !incomingText.trim()) {
         incomingText = att.title;
@@ -150,14 +198,41 @@ export async function handleMessagingEvent({
     }
   }
 
+  if (!incomingText.trim() && downloadTasks.length === 0) {
+    if (sawUnsupported) {
+      await reply(KHMER_MESSAGES.unsupportedAttachment);
+      return { handled: true, reply: KHMER_MESSAGES.unsupportedAttachment, error: 'unsupported_media' };
+    }
+    return { handled: false, reason: 'empty_message' };
+  }
+
+  // Fire mark_seen -> typing_on concurrently with media download & Gemini inference
+  // instead of blocking the critical path on two serial Graph API round-trips.
+  indicatorPromise = (async () => {
+    await notifyAction('mark_seen');
+    await notifyAction('typing_on');
+  })();
+
+  let mediaItems = [];
+  let sawMediaDownloadError = false;
+
+  if (downloadTasks.length > 0) {
+    const dl = await downloadAttachmentsParallel(downloadTasks, {
+      maxMediaBytes: config.maxMediaBytes,
+      downloadFn: safeDownloadMedia,
+    });
+    if (dl.sizeExceeded) {
+      await reply(KHMER_MESSAGES.mediaTooLarge);
+      return { handled: true, reply: KHMER_MESSAGES.mediaTooLarge, error: 'media_too_large' };
+    }
+    mediaItems = dl.mediaItems;
+    sawMediaDownloadError = dl.sawDownloadError;
+  }
+
   if (!incomingText.trim() && mediaItems.length === 0) {
     if (sawMediaDownloadError) {
       await reply(KHMER_MESSAGES.mediaDownloadFailed);
       return { handled: true, reply: KHMER_MESSAGES.mediaDownloadFailed, error: 'media_download_failed' };
-    }
-    if (sawUnsupported) {
-      await reply(KHMER_MESSAGES.unsupportedAttachment);
-      return { handled: true, reply: KHMER_MESSAGES.unsupportedAttachment, error: 'unsupported_media' };
     }
     return { handled: false, reason: 'empty_message' };
   }
