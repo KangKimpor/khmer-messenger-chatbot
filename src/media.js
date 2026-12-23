@@ -120,28 +120,76 @@ export function detectImageMimeType(contentType = '', url = '', buffer = null) {
   return 'image/jpeg';
 }
 
-/**
- * Downloads a remote media attachment from Messenger CDN into memory,
- * enforcing a max byte size and timeout.
- */
-export async function downloadMedia(url, { kind = 'audio', maxBytes = 15 * 1024 * 1024, timeoutMs = 20000 } = {}) {
+const DEFAULT_ALLOWED_MEDIA_HOSTS = [
+  'fbsbx.com',
+  'fbcdn.net',
+  'facebook.com',
+  'messenger.com',
+];
+
+function isHostAllowed(hostname, allowedHosts) {
+  const host = hostname.toLowerCase();
+  return allowedHosts.some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+function validateMediaUrl(url, { allowHttp = false, allowedHosts = DEFAULT_ALLOWED_MEDIA_HOSTS } = {}) {
   let parsedUrl;
   try {
     parsedUrl = new URL(url);
   } catch {
     throw new Error('Invalid media URL');
   }
-  if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+  if (parsedUrl.protocol !== 'https:' && !(allowHttp && parsedUrl.protocol === 'http:')) {
     throw new Error('Unsupported media URL protocol');
   }
+  if (Array.isArray(allowedHosts) && allowedHosts.length > 0 && !isHostAllowed(parsedUrl.hostname, allowedHosts)) {
+    throw new Error(`Untrusted media host: ${parsedUrl.hostname}`);
+  }
+  return parsedUrl;
+}
+
+/**
+ * Downloads a remote media attachment from trusted Meta CDN hosts into memory,
+ * enforcing HTTPS, redirect host validation, a max byte size, and a timeout.
+ */
+export async function downloadMedia(
+  url,
+  {
+    kind = 'audio',
+    maxBytes = 12 * 1024 * 1024,
+    timeoutMs = 20000,
+    maxRedirects = 3,
+    allowHttp = false,
+    allowedHosts = DEFAULT_ALLOWED_MEDIA_HOSTS,
+    fetchImpl = fetch,
+  } = {}
+) {
+  let currentUrl = validateMediaUrl(url, { allowHttp, allowedHosts }).href;
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const response = await fetch(url, { signal: controller.signal, redirect: 'follow' });
-    if (!response.ok) {
-      throw new Error(`Failed to download ${kind}: HTTP ${response.status}`);
+    let response;
+    for (let redirects = 0; redirects <= maxRedirects; redirects++) {
+      response = await fetchImpl(currentUrl, { signal: controller.signal, redirect: 'manual' });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get('location');
+        if (!location) {
+          throw new Error(`Redirect missing location header for ${kind}`);
+        }
+        if (redirects === maxRedirects) {
+          throw new Error(`Too many redirects downloading ${kind}`);
+        }
+        const nextUrl = new URL(location, currentUrl).href;
+        currentUrl = validateMediaUrl(nextUrl, { allowHttp, allowedHosts }).href;
+        continue;
+      }
+      break;
+    }
+
+    if (!response || !response.ok) {
+      throw new Error(`Failed to download ${kind}: HTTP ${response?.status ?? 'unknown'}`);
     }
 
     const declaredLen = Number.parseInt(response.headers.get('content-length') || '0', 10);

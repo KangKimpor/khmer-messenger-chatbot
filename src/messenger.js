@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 
 const MESSENGER_TEXT_LIMIT = 1900; // Meta limit is 2000 UTF-16 code units; keep safe margin.
+const graphemeSegmenter = new Intl.Segmenter('km', { granularity: 'grapheme' });
 
 /**
  * Verifies Meta's X-Hub-Signature-256 header against the raw request body Buffer.
+ * Always fails closed when appSecret or signatureHeader is missing.
  */
 export function verifyMetaSignature(rawBody, signatureHeader, appSecret) {
-  if (!appSecret) return true;
-  if (!signatureHeader || !signatureHeader.startsWith('sha256=')) return false;
+  if (!appSecret || !signatureHeader || !signatureHeader.startsWith('sha256=')) return false;
 
   const expectedHex = crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
   const providedHex = signatureHeader.slice('sha256='.length).trim();
@@ -46,12 +47,14 @@ export function splitMessageForMessenger(text, maxLen = MESSENGER_TEXT_LIMIT) {
     }
 
     if (splitAt === -1) {
-      splitAt = maxLen;
-      // Avoid cutting inside a UTF-16 surrogate pair (e.g. emojis).
-      const code = remaining.charCodeAt(splitAt - 1);
-      if (code >= 0xd800 && code <= 0xdbff) {
-        splitAt -= 1;
+      // Split on grapheme cluster boundaries so Khmer base consonants stay attached
+      // to their subscripts/combining marks and emoji ZWJ sequences remain intact.
+      let len = 0;
+      for (const { segment } of graphemeSegmenter.segment(remaining)) {
+        if (len + segment.length > maxLen) break;
+        len += segment.length;
       }
+      splitAt = len > 0 ? len : maxLen;
     }
 
     const part = remaining.slice(0, splitAt).trim();

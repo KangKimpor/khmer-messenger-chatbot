@@ -3,10 +3,12 @@ services:
     name: khmer-messenger-chatbot
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: echo "No build required"
     startCommand: npm start
     healthCheckPath: /health
     envVars:
+      - key: NODE_ENV
+        value: production
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL

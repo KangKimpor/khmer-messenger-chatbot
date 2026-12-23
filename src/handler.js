@@ -7,6 +7,7 @@ const RESET_COMMANDS = new Set(['/reset', 'reset', 'ចាប់ផ្តើម�
 const KHMER_MESSAGES = {
   resetDone: 'បាទ! បានសម្អាតប្រវត្តិសន្ទនារួចរាល់ហើយ។ តើខ្ញុំអាចជួយអ្វីបានខ្លះ? 😊',
   mediaTooLarge: 'សូមអភ័យទោស សំឡេង ឬរូបភាពនេះមានទំហំធំពេក។ សូមផ្ញើឱ្យខ្លីជាងនេះ ឬវាយជាអក្សរជំនួស។',
+  mediaDownloadFailed: 'សូមអភ័យទោស ខ្ញុំមិនអាចទាញយកសំឡេង ឬរូបភាពនេះបានទេ។ សូមសាកល្បងផ្ញើម្តងទៀត ឬវាយជាអក្សរជំនួស។',
   unsupportedAttachment: 'សូមអភ័យទោស ខ្ញុំអាចយល់បានតែសារជាអក្សរ សំឡេង (Voice Message) និងរូបភាពប៉ុណ្ណោះ។',
   rateLimited: 'សូមអភ័យទោស បច្ចុប្បន្នប្រព័ន្ធកំពុងមានអ្នកប្រើប្រាស់ច្រើន។ សូមសាកល្បងផ្ញើម្តងទៀតបន្តិចទៀតណា។',
   genericError: 'សូមអភ័យទោស មានបញ្ហាបច្ចេកទេសបន្តិច។ សូមសាកល្បងផ្ញើម្តងទៀត ឬរង់ចាំបុគ្គលិកយើងខ្ញុំឆ្លើយតប។',
@@ -102,18 +103,31 @@ export async function handleMessagingEvent({
   await notifyAction('typing_on');
 
   const mediaItems = [];
+  let totalMediaBytes = 0;
   let sawUnsupported = false;
+  let sawMediaDownloadError = false;
 
   for (const att of attachments) {
     const type = att?.type;
     const url = att?.payload?.url;
 
     if ((type === 'audio' || type === 'image') && url) {
+      const remainingBytes = config.maxMediaBytes - totalMediaBytes;
+      if (remainingBytes <= 0) {
+        await reply(KHMER_MESSAGES.mediaTooLarge);
+        return { handled: true, reply: KHMER_MESSAGES.mediaTooLarge, error: 'media_too_large' };
+      }
       try {
         const downloaded = await safeDownloadMedia(url, {
           kind: type,
-          maxBytes: config.maxMediaBytes,
+          maxBytes: remainingBytes,
         });
+        const itemBytes = downloaded.bytes ?? downloaded.buffer?.length ?? 0;
+        totalMediaBytes += itemBytes;
+        if (totalMediaBytes > config.maxMediaBytes) {
+          await reply(KHMER_MESSAGES.mediaTooLarge);
+          return { handled: true, reply: KHMER_MESSAGES.mediaTooLarge, error: 'media_too_large' };
+        }
         mediaItems.push({ kind: type, ...downloaded });
       } catch (err) {
         console.error(`[media] Failed to download ${type}:`, err.message);
@@ -121,6 +135,7 @@ export async function handleMessagingEvent({
           await reply(KHMER_MESSAGES.mediaTooLarge);
           return { handled: true, reply: KHMER_MESSAGES.mediaTooLarge, error: 'media_too_large' };
         }
+        sawMediaDownloadError = true;
       }
     } else if (type === 'fallback' || type === 'location') {
       if (att.title && !incomingText.trim()) {
@@ -136,6 +151,10 @@ export async function handleMessagingEvent({
   }
 
   if (!incomingText.trim() && mediaItems.length === 0) {
+    if (sawMediaDownloadError) {
+      await reply(KHMER_MESSAGES.mediaDownloadFailed);
+      return { handled: true, reply: KHMER_MESSAGES.mediaDownloadFailed, error: 'media_download_failed' };
+    }
     if (sawUnsupported) {
       await reply(KHMER_MESSAGES.unsupportedAttachment);
       return { handled: true, reply: KHMER_MESSAGES.unsupportedAttachment, error: 'unsupported_media' };

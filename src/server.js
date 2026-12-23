@@ -158,6 +158,9 @@ export function createAppServer(config, deps = {}) {
 
       const mediaItems = [];
       if (body.media?.data && body.media?.kind) {
+        if (body.media.kind !== 'audio' && body.media.kind !== 'image') {
+          return sendJson(res, 400, { error: 'Unsupported media kind (use audio or image)' });
+        }
         const buffer = Buffer.from(body.media.data, 'base64');
         if (buffer.length > config.maxMediaBytes) {
           return sendJson(res, 413, { error: 'Media exceeds MAX_MEDIA_BYTES limit' });
@@ -218,6 +221,10 @@ const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPat
 if (isMain) {
   loadEnvFile('.env');
   const config = loadConfig(process.env);
+  if (config.isProduction && config.strictSignature && !config.metaAppSecret) {
+    console.error('[fatal] META_APP_SECRET is required in production when webhook signature verification is enabled.');
+    process.exit(1);
+  }
   const server = createAppServer(config);
 
   server.listen(config.port, () => {
@@ -231,6 +238,12 @@ if (isMain) {
     }
     if (!config.metaPageAccessToken || !config.metaVerifyToken) {
       console.warn('  [warn] Meta credentials missing. You can still test in the local playground!');
+    }
+    if (!config.metaAppSecret) {
+      console.warn('  [warn] META_APP_SECRET is missing — webhook signature verification is DISABLED (local dev only).');
+    }
+    if (config.isProduction && config.enablePlayground) {
+      console.warn('  [warn] ENABLE_PLAYGROUND=true in production exposes /api/test-chat publicly.');
     }
   });
 }

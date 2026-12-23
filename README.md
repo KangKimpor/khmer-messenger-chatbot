@@ -19,12 +19,13 @@ A zero-dependency Node.js chatbot for your **Facebook Page / Messenger** that:
 | Facebook Page / Messenger Webhook & Send API | Meta for Developers Platform | **Free** (24-hour reply window) |
 | Local Testing HTTPS Tunnel | Cloudflare Quick Tunnel (`cloudflared`) | **Free** (no account needed) |
 | 24/7 Cloud Hosting | Render Free Web Service (`render.yaml`) or Hugging Face Spaces (`Dockerfile`) | **Free** |
-| Chat Memory | Local JSON file (`data/conversations.json`) | **Free** |
+| Chat Memory | Local JSON file (`data/conversations.json`, temporary on Render free tier) | **Free** |
 
 > **Free-tier notes:**
 > - **Gemini API Free Tier** has rate limits (RPM/RPD per project) and inputs (including voice notes) may be used by Google to improve models. Don't send sensitive private data like passwords or ID cards.
 > - **Meta Messenger API** is free for standard replies within 24 hours after a customer messages your Page. In **Development Mode**, only App Admins/Developers/Testers can message the bot. To serve the general public, submit for free **App Review** with `pages_messaging` permission.
-> - **Render Free Tier** spins down after 15 minutes of inactivity and wakes up on the next request (~30s). A free cron ping (or running on an old laptop/Oracle Cloud Always Free VM) avoids cold starts.
+> - **Render Free Tier** spins down after 15 minutes of inactivity (wakes up on the next request in ~30s) and uses an **ephemeral filesystem**, so `data/conversations.json` resets on spin-down, restart, or redeploy. For persistent memory on Render free, swap `src/store.js` for a free external DB (e.g., Supabase/Upstash Redis) or self-host on a free VM.
+> - **Security:** `META_APP_SECRET` is required in `NODE_ENV=production` so forged webhook requests are rejected. Media downloads are restricted to HTTPS on trusted Meta CDN hosts (`fbsbx.com`, `fbcdn.net`, `facebook.com`, `messenger.com`).
 
 ---
 

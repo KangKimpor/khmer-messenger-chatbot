@@ -50,11 +50,27 @@ export async function generateKhmerReply({
     throw new Error('No input parts provided to Gemini');
   }
 
+  // Ensure history strictly alternates user/model turns and ends with model
+  // so the appended current user message satisfies Gemini's turn ordering rule.
+  const normalizedHistory = [];
+  for (const turn of history) {
+    const role = turn.role === 'model' ? 'model' : 'user';
+    const text = typeof turn.text === 'string' ? turn.text : '';
+    if (!text) continue;
+    if (normalizedHistory.length === 0 && role !== 'user') continue;
+    const prev = normalizedHistory[normalizedHistory.length - 1];
+    if (prev && prev.role === role) {
+      prev.parts[0].text += `\n${text}`;
+      continue;
+    }
+    normalizedHistory.push({ role, parts: [{ text }] });
+  }
+  while (normalizedHistory.length > 0 && normalizedHistory[normalizedHistory.length - 1].role === 'user') {
+    normalizedHistory.pop();
+  }
+
   const contents = [
-    ...history.map((turn) => ({
-      role: turn.role === 'model' ? 'model' : 'user',
-      parts: [{ text: turn.text }],
-    })),
+    ...normalizedHistory,
     {
       role: 'user',
       parts: userParts,

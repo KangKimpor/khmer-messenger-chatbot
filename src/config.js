@@ -34,14 +34,17 @@ export function loadEnvFile(filePath = '.env') {
 export function loadConfig(env = process.env) {
   const port = Number.parseInt(env.PORT || '3000', 10);
   const maxHistoryTurns = Number.parseInt(env.MAX_HISTORY_TURNS || '10', 10);
-  const maxMediaBytes = Number.parseInt(env.MAX_MEDIA_BYTES || String(15 * 1024 * 1024), 10);
+  const maxMediaBytes = Number.parseInt(env.MAX_MEDIA_BYTES || String(12 * 1024 * 1024), 10);
   const metaAppSecret = (env.META_APP_SECRET || '').trim();
+  const isProduction = env.NODE_ENV === 'production';
   const strictSignature =
+    isProduction ||
     env.STRICT_SIGNATURE === 'true' ||
     (env.STRICT_SIGNATURE !== 'false' && Boolean(metaAppSecret));
 
   return {
     port: Number.isFinite(port) && port > 0 ? port : 3000,
+    isProduction,
     geminiApiKey: (env.GEMINI_API_KEY || '').trim(),
     geminiModel: (env.GEMINI_MODEL || 'gemini-3.8-flash').trim(),
     geminiFallbackModel: (env.GEMINI_FALLBACK_MODEL || 'gemini-3.6-flash').trim(),
@@ -51,7 +54,7 @@ export function loadConfig(env = process.env) {
     strictSignature,
     metaGraphVersion: (env.META_GRAPH_VERSION || 'v22.0').trim(),
     maxHistoryTurns: Number.isFinite(maxHistoryTurns) && maxHistoryTurns >= 0 ? maxHistoryTurns : 10,
-    maxMediaBytes: Number.isFinite(maxMediaBytes) && maxMediaBytes > 0 ? maxMediaBytes : 15 * 1024 * 1024,
+    maxMediaBytes: Number.isFinite(maxMediaBytes) && maxMediaBytes > 0 ? maxMediaBytes : 12 * 1024 * 1024,
     dataFile: path.resolve(process.cwd(), env.DATA_FILE || 'data/conversations.json'),
     systemPromptFile: path.resolve(process.cwd(), env.SYSTEM_PROMPT_FILE || 'config/system-prompt.txt'),
     enablePlayground: env.ENABLE_PLAYGROUND === 'true',
