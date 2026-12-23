@@ -1,0 +1,17 @@
+{
+  "name": "khmer-messenger-chatbot",
+  "version": "1.0.0",
+  "description": "100% free Facebook Page / Messenger chatbot that reads Khmer text, listens to Khmer voice messages, and replies in natural Khmer using Google Gemini API free tier.",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/*.test.js",
+    "simulate": "node scripts/simulate-webhook.js"
+  },
+  "license": "MIT"
+}

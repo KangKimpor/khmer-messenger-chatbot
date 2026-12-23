@@ -1,0 +1,13 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Runtime conversation memory
+data/
+
+# Node / OS
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
